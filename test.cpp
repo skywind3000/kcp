@@ -159,8 +159,65 @@ void test(int mode)
 	char ch; scanf("%c", &ch);
 }
 
+struct PacingTest {
+	IUINT32 budget;
+	int packets;
+};
+
+static IUINT32 pacing_rate(ikcpcb *kcp)
+{
+	return ((PacingTest*)kcp->user)->budget;
+}
+
+static int count_output(const char *, int, ikcpcb *, void *user)
+{
+	((PacingTest*)user)->packets++;
+	return 0;
+}
+
+// 发送额度不足时，首次发送、快速重传和超时重传都应保留到下一次刷新。
+static void test_pacing()
+{
+	PacingTest pacing = { 3, 0 };
+	IKCPOPS ops = {};
+	ops.pacing_rate = pacing_rate;
+	ikcpcb *kcp = ikcp_create(1, &pacing);
+	ikcp_setcc(kcp, &ops);
+	ikcp_setoutput(kcp, count_output);
+	kcp->cwnd = 1;
+	kcp->fastresend = 2;
+	ikcp_send(kcp, "data", 4);
+	ikcp_update(kcp, 0);
+	IKCPSEG *seg = iqueue_entry(kcp->snd_buf.next, IKCPSEG, node);
+	assert(seg->xmit == 0 && pacing.packets == 0);
+
+	pacing.budget = 4;
+	ikcp_flush(kcp);
+	assert(seg->xmit == 1 && pacing.packets == 1);
+
+	seg->fastack = 2;
+	pacing.budget = 0;
+	ikcp_flush(kcp);
+	assert(seg->xmit == 1 && seg->fastack == 2 && pacing.packets == 1);
+	pacing.budget = 4;
+	ikcp_flush(kcp);
+	assert(seg->xmit == 2 && seg->fastack == 0 && pacing.packets == 2);
+
+	IUINT32 rto = seg->rto;
+	IUINT32 due = seg->resendts;
+	pacing.budget = 0;
+	ikcp_update(kcp, due);
+	assert(seg->resendts == due && seg->rto == rto);
+	assert(seg->xmit == 2 && kcp->xmit == 0 && pacing.packets == 2);
+	pacing.budget = 4;
+	ikcp_flush(kcp);
+	assert(seg->xmit == 3 && kcp->xmit == 1 && pacing.packets == 3);
+	ikcp_release(kcp);
+}
+
 int main()
 {
+	test_pacing();
 	test(0);	// 默认模式，类似 TCP：正常模式，无快速重传，常规流控
 	test(1);	// 普通模式，关闭流控等
 	test(2);	// 快速模式，所有开关都打开，且关闭流控
