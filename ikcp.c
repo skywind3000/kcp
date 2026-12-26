@@ -1116,47 +1116,41 @@ void ikcp_flush(ikcpcb *kcp)
 	// flush data segments
 	for (p = kcp->snd_buf.next; p != &kcp->snd_buf; p = p->next) {
 		IKCPSEG *segment = iqueue_entry(p, IKCPSEG, node);
-		int needsend = 0;
-		if (segment->xmit == 0) {
-			needsend = 1;
-			segment->xmit++;
-			segment->rto = kcp->rx_rto;
-			segment->resendts = current + segment->rto + rtomin;
-		}
-		else if (_itimediff(current, segment->resendts) >= 0) {
-			needsend = 1;
-			segment->xmit++;
-			kcp->xmit++;
-			if (kcp->nodelay == 0) {
-				segment->rto += _imax_(segment->rto, (IUINT32)kcp->rx_rto);
-			}	else {
-				IINT32 step = (kcp->nodelay < 2)? 
-					((IINT32)(segment->rto)) : kcp->rx_rto;
-				segment->rto += step / 2;
-			}
-			segment->resendts = current + segment->rto;
-			lost = 1;
-		}
-		else if (segment->fastack >= resent) {
-			if ((int)segment->xmit <= kcp->fastlimit || 
-				kcp->fastlimit <= 0) {
-				needsend = 1;
-				segment->xmit++;
-				segment->fastack = 0;
-				segment->resendts = current + segment->rto;
-				change++;
-			}
-		}
+		int first_send = (segment->xmit == 0);
+		int timed_out = _itimediff(current, segment->resendts) >= 0;
+		int fast_retransmit = segment->fastack >= resent &&
+			(kcp->fastlimit <= 0 || (int)segment->xmit <= kcp->fastlimit);
 
-		if (needsend) {
+		if (first_send || timed_out || fast_retransmit) {
 			int need;
-			segment->ts = current;
-			segment->wnd = seg.wnd;
-			segment->una = kcp->rcv_nxt;
-
+			// Defer the send without starting a timer or counting a loss.
 			if (pacing_budget >= 0 && pacing_budget < (IINT32)segment->len) {
 				break;
 			}
+
+			segment->xmit++;
+			if (first_send) {
+				segment->rto = kcp->rx_rto;
+			}
+			else if (timed_out) {
+				kcp->xmit++;
+				if (kcp->nodelay == 0) {
+					segment->rto += _imax_(segment->rto, (IUINT32)kcp->rx_rto);
+				}	else {
+					IINT32 step = (kcp->nodelay < 2)?
+						((IINT32)(segment->rto)) : kcp->rx_rto;
+					segment->rto += step / 2;
+				}
+				lost = 1;
+			}
+			else {
+				segment->fastack = 0;
+				change++;
+			}
+			segment->resendts = current + segment->rto + (first_send ? rtomin : 0);
+			segment->ts = current;
+			segment->wnd = seg.wnd;
+			segment->una = kcp->rcv_nxt;
 
 			if (kcp->ccops && kcp->ccops->on_pkt_sent) {
 				kcp->ccops->on_pkt_sent(kcp, segment->sn, current,
